@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
-import { config } from '../config.js';
+import { config, getAllowedOrigins, SESSION_COOKIE_CLEAR_OPTIONS } from '../config.js';
 import { getDb } from '../db/database.js';
 import { hashSessionToken } from '../services/security.js';
 
@@ -30,6 +30,19 @@ export function getClientIp(req: Request): string {
   return req.ip ?? '';
 }
 
+function isOriginAllowed(origin: string, req: Request): boolean {
+  const normalized = origin.trim().replace(/\/+$/, '');
+  const allowedOrigins = getAllowedOrigins();
+  if (allowedOrigins.has(normalized)) {
+    return true;
+  }
+  const host = req.get('host');
+  if (host && (normalized === `http://${host}` || normalized === `https://${host}`)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * CSRF defense-in-depth for cookie-authenticated state-changing requests:
  * Requires Origin/Referer match OR explicit X-SubRadar-CSRF header (cannot be set cross-origin without CORS preflight).
@@ -43,19 +56,29 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
 
   const csrfHeader = req.headers['x-subradar-csrf'];
   const origin = req.headers.origin;
-  const allowedOrigins = new Set([
-    config.clientOrigin,
-    `http://localhost:${config.port}`,
-    `http://127.0.0.1:${config.port}`,
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-  ]);
 
-  if (origin && !allowedOrigins.has(origin)) {
+  if (origin && !isOriginAllowed(origin, req)) {
     res.status(403).json({
       error: 'Odrzucono żądanie z niedozwolonego źródła (ochrona CSRF).',
     });
     return;
+  }
+
+  if (!origin && req.headers.referer && !csrfHeader) {
+    try {
+      const refOrigin = new URL(req.headers.referer).origin;
+      if (!isOriginAllowed(refOrigin, req)) {
+        res.status(403).json({
+          error: 'Odrzucono żądanie z niedozwolonego źródła Referer (ochrona CSRF).',
+        });
+        return;
+      }
+    } catch {
+      res.status(403).json({
+        error: 'Nieprawidłowy nagłówek Referer (ochrona CSRF).',
+      });
+      return;
+    }
   }
 
   // In non-browser API tests without Origin header, allow if header is present or no cookie is being used on public login/register
@@ -107,7 +130,10 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     | undefined;
 
   if (!row || row.revoked_at || new Date(row.expires_at).getTime() <= Date.now()) {
-    res.clearCookie(config.sessionCookieName, { path: '/' });
+    if (row && !row.revoked_at && new Date(row.expires_at).getTime() <= Date.now()) {
+      db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
+    }
+    res.clearCookie(config.sessionCookieName, SESSION_COOKIE_CLEAR_OPTIONS);
     res.status(401).json({ error: 'Sesja wygasła lub została unieważniona.' });
     return;
   }

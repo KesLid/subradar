@@ -52,7 +52,7 @@ accountingRouter.get('/vat-report', (req, res) => {
       : 0;
     const vatReverseChargePln =
       r.vat_scheme === 'KSEF_PL_23'
-        ? Math.round(r.amount_pln_monthly * 0.23 * 100) / 100
+        ? 0
         : Math.round(r.amount_pln_monthly * 0.23 * 100) / 100;
 
     return {
@@ -70,9 +70,11 @@ accountingRouter.get('/vat-report', (req, res) => {
       .filter((r) => r.vat_scheme !== 'KSEF_PL_23')
       .reduce((s, r) => s + r.amount_pln_monthly, 0)
   );
-  const totalMonthlyFxLossPln = Math.round(
-    enriched.reduce((s, r) => s + r.estimatedMonthlyFxLossPln, 0)
+  const rawTotalMonthlyFxLossPln = enriched.reduce(
+    (s, r) => s + r.estimatedMonthlyFxLossPln,
+    0
   );
+  const totalMonthlyFxLossPln = Math.round(rawTotalMonthlyFxLossPln);
 
   res.json({
     organization: org,
@@ -84,7 +86,7 @@ accountingRouter.get('/vat-report', (req, res) => {
       importUslugMonthlyPln,
       vatReverseChargeMonthlyPln: Math.round(importUslugMonthlyPln * 0.23),
       totalMonthlyFxLossPln,
-      totalAnnualFxLossPln: totalMonthlyFxLossPln * 12,
+      totalAnnualFxLossPln: Math.round(rawTotalMonthlyFxLossPln * 12),
     },
     items: enriched,
   });
@@ -103,19 +105,28 @@ accountingRouter.patch(
     const db = getDb();
     const orgId = req.authUser!.orgId;
     const existing = db
-      .prepare('SELECT id, vendor_name FROM subscriptions WHERE id = ? AND org_id = ?')
-      .get(String(req.params.id ?? ''), orgId) as { id: string; vendor_name: string } | undefined;
+      .prepare('SELECT id, vendor_name, ksef_ref FROM subscriptions WHERE id = ? AND org_id = ?')
+      .get(String(req.params.id ?? ''), orgId) as
+      | { id: string; vendor_name: string; ksef_ref: string | null }
+      | undefined;
 
     if (!existing) {
       res.status(404).json({ error: 'Nie znaleziono subskrypcji.' });
       return;
     }
 
+    const nextKsefRef =
+      parsed.data.ksefRef === undefined
+        ? existing.ksef_ref
+        : parsed.data.ksefRef === null || parsed.data.ksefRef === ''
+          ? null
+          : parsed.data.ksefRef;
+
     db.prepare(`
       UPDATE subscriptions
-      SET invoice_status = ?, ksef_ref = COALESCE(?, ksef_ref), updated_at = datetime('now')
+      SET invoice_status = ?, ksef_ref = ?, updated_at = datetime('now')
       WHERE id = ? AND org_id = ?
-    `).run(parsed.data.invoiceStatus, parsed.data.ksefRef ?? null, existing.id, orgId);
+    `).run(parsed.data.invoiceStatus, nextKsefRef, existing.id, orgId);
 
     writeAuditLog({
       orgId,
@@ -127,7 +138,7 @@ accountingRouter.patch(
       details: {
         vendor: existing.vendor_name,
         invoiceStatus: parsed.data.invoiceStatus,
-        ksefRef: parsed.data.ksefRef ?? null,
+        ksefRef: nextKsefRef,
       },
       ipAddress: getClientIp(req),
       userAgent: req.get('user-agent') ?? '',
@@ -167,7 +178,10 @@ accountingRouter.get('/export.csv', (req, res) => {
   const lines = [headers.map(sanitizeCsvCell).join(';')];
   for (const r of rows) {
     const rate = NBP_FX_RATES[r.currency] ?? 1;
-    const vat = Math.round(r.amount_pln_monthly * 0.23 * 100) / 100;
+    const vat =
+      r.vat_scheme === 'KSEF_PL_23'
+        ? 0
+        : Math.round(r.amount_pln_monthly * 0.23 * 100) / 100;
     lines.push(
       [
         r.vendor_name,

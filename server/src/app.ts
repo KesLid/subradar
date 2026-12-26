@@ -5,7 +5,7 @@ import cors from 'cors';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
-import { config } from './config.js';
+import { config, getAllowedOrigins } from './config.js';
 import { csrfProtection } from './middleware/auth.js';
 import { accountingRouter } from './routes/accounting.js';
 import { authRouter } from './routes/auth.js';
@@ -43,13 +43,7 @@ export function createApp() {
 
   app.use(
     cors({
-      origin: [
-        config.clientOrigin,
-        `http://localhost:${config.port}`,
-        `http://127.0.0.1:${config.port}`,
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-      ],
+      origin: Array.from(getAllowedOrigins()),
       credentials: true,
     })
   );
@@ -86,23 +80,36 @@ export function createApp() {
   app.use('/api/accounting', accountingRouter);
   app.use('/api/security', securityRouter);
 
+  // Return JSON 404 for unknown API routes instead of HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Nie znaleziono zasobu API.' });
+  });
+
   // Serve built React frontend in production / single-container deployment
-  const clientDistPath = path.resolve(process.cwd(), '..', 'client', 'dist');
+  const clientDistPath = path.resolve(config.serverRoot, '..', 'client', 'dist');
   if (fs.existsSync(clientDistPath)) {
     app.use(express.static(clientDistPath));
     app.get(/^(?!\/api).*/, (_req, res) => {
-      res.sendFile(path.join(clientDistPath, 'index.html'));
+      res.sendFile('index.html', { root: clientDistPath });
     });
   }
 
   // Centralized error handler — never expose internal stack traces to clients
   app.use(
     (
-      err: Error,
+      err: Error & { type?: string; status?: number },
       _req: express.Request,
       res: express.Response,
       _next: express.NextFunction
     ) => {
+      if (err.type === 'entity.parse.failed') {
+        res.status(400).json({ error: 'Nieprawidłowy format JSON w treści żądania.' });
+        return;
+      }
+      if (err.type === 'entity.too.large') {
+        res.status(413).json({ error: 'Przekroczono maksymalny dozwolony rozmiar żądania.' });
+        return;
+      }
       if (!config.isProduction) {
         console.error('[SubRadar Error]', err);
       }

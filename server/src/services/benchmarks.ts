@@ -170,11 +170,28 @@ export const VENDOR_BENCHMARKS: VendorBenchmark[] = [
   },
 ];
 
+const VENDOR_ALIASES: Record<string, string[]> = {
+  aws: ['amazon web services', 'aws'],
+  atlassian: ['atlassian', 'jira', 'confluence'],
+  openai: ['openai', 'chatgpt'],
+  github: ['github'],
+  hubspot: ['hubspot'],
+  figma: ['figma'],
+  slack: ['slack'],
+  datadog: ['datadog'],
+  notion: ['notion'],
+  adobe: ['adobe'],
+  vercel: ['vercel'],
+  sentry: ['sentry'],
+};
+
 export function findVendorBenchmark(vendorName: string): VendorBenchmark {
-  const lower = vendorName.toLowerCase();
-  const matched = VENDOR_BENCHMARKS.find(
-    (b) => lower.includes(b.vendorKey) || b.displayName.toLowerCase().includes(lower)
-  );
+  const lower = vendorName.trim().toLowerCase();
+  const matched = VENDOR_BENCHMARKS.find((b) => {
+    if (lower.includes(b.vendorKey)) return true;
+    const aliases = VENDOR_ALIASES[b.vendorKey] ?? [];
+    return aliases.some((alias) => lower.includes(alias));
+  });
   if (matched) return matched;
 
   return {
@@ -205,11 +222,13 @@ export function calculateNoticeWindow(
   noticePeriodDays: number,
   nowDate: Date = new Date()
 ): NoticeCalculation {
-  const renewal = new Date(`${renewalDateIso.slice(0, 10)}T00:00:00Z`);
   const todayUtc = new Date(
     Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())
   );
-  const cutoff = new Date(renewal.getTime() - noticePeriodDays * 86_400_000);
+  const safeNoticeDays = Number.isFinite(noticePeriodDays) ? Math.max(0, Math.round(noticePeriodDays)) : 0;
+  const parsedRenewal = new Date(`${renewalDateIso.slice(0, 10)}T00:00:00Z`);
+  const renewal = Number.isNaN(parsedRenewal.getTime()) ? todayUtc : parsedRenewal;
+  const cutoff = new Date(renewal.getTime() - safeNoticeDays * 86_400_000);
 
   const daysUntilRenewal = Math.ceil((renewal.getTime() - todayUtc.getTime()) / 86_400_000);
   const daysUntilNoticeCutoff = Math.ceil((cutoff.getTime() - todayUtc.getTime()) / 86_400_000);
@@ -224,7 +243,7 @@ export function calculateNoticeWindow(
   }
 
   return {
-    renewalDate: renewalDateIso.slice(0, 10),
+    renewalDate: renewal.toISOString().slice(0, 10),
     noticeCutoffDate: cutoff.toISOString().slice(0, 10),
     daysUntilRenewal,
     daysUntilNoticeCutoff,
@@ -290,7 +309,7 @@ Działając w imieniu ${p.companyName} (NIP: ${p.companyNip}), niniejszym skład
 Prosimy o:
 1. Pisemne potwierdzenie przyjęcia wypowiedzenia oraz wyłączenia automatycznego odnowienia subskrypcji.
 2. Potwierdzenie, że po dniu ${p.renewalDate} nie zostaną pobrane żadne kolejne opłaty z podpiętej metody płatności.
-3. W przypadku chęci przedstawienia zaktualizowanej oferty dostosowanej do naszego realnego wykorzystania (${targetSeats} aktywnych licencji zamiast ${p.seatsPurchased}) oraz rabatu odnowieniowego na poziomie ${p.targetDiscountPct}%, prosimy o przesłanie propozycji przed końcem okresu umowy.
+3. W przypadku chęci przedstawienia zaktualizowanej oferty dostosowanej do naszego realnego wykorzystania (${targetSeats < p.seatsPurchased ? `${targetSeats} aktywnych licencji zamiast ${p.seatsPurchased}` : `${targetSeats} aktywnych licencji`}) oraz rabatu odnowieniowego na poziomie ${p.targetDiscountPct}%, prosimy o przesłanie propozycji przed końcem okresu umowy.
 
 Z poważaniem,
 ${p.senderName}
@@ -366,7 +385,12 @@ export function generateRenewalIcs(events: Array<{
   ];
 
   for (const ev of events) {
-    const dtStart = ev.noticeCutoffDate.replace(/-/g, '');
+    const dtStartDate = new Date(`${ev.noticeCutoffDate.slice(0, 10)}T00:00:00Z`);
+    const safeStart = Number.isNaN(dtStartDate.getTime()) ? new Date() : dtStartDate;
+    const dtEndDate = new Date(safeStart.getTime() + 86_400_000);
+    const dtStart = safeStart.toISOString().slice(0, 10).replace(/-/g, '');
+    const dtEnd = dtEndDate.toISOString().slice(0, 10).replace(/-/g, '');
+    const safeUid = ev.id.replace(/[^A-Za-z0-9._-]/g, '_') || 'event';
     const summary = sanitizeIcsText(
       `[SubRadar] TERMIN WYPOWIEDZENIA: ${ev.vendorName} (${Math.round(ev.annualPln)} PLN/rok)`
     );
@@ -376,9 +400,10 @@ export function generateRenewalIcs(events: Array<{
 
     lines.push(
       'BEGIN:VEVENT',
-      `UID:${sanitizeIcsText(ev.id)}@subradar.pl`,
+      `UID:${safeUid}@subradar.pl`,
       `DTSTAMP:${nowStamp}`,
       `DTSTART;VALUE=DATE:${dtStart}`,
+      `DTEND;VALUE=DATE:${dtEnd}`,
       `SUMMARY:${summary}`,
       `DESCRIPTION:${desc}`,
       'BEGIN:VALARM',
@@ -391,5 +416,5 @@ export function generateRenewalIcs(events: Array<{
   }
 
   lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
+  return `${lines.join('\r\n')}\r\n`;
 }

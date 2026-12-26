@@ -98,18 +98,95 @@ function splitCsvLine(line: string, delimiter: string): string[] {
   return result;
 }
 
+function normalizeHeaderToken(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ł/g, 'l')
+    .replace(/Ł/g, 'l')
+    .replace(/[#_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function detectDelimiter(line: string): string {
+  const candidates = [';', ',', '\t'] as const;
+  let best: string = ',';
+  let bestCount = 0;
+  for (const delim of candidates) {
+    const count = splitCsvLine(line, delim).length;
+    if (count > bestCount) {
+      bestCount = count;
+      best = delim;
+    }
+  }
+  return best;
+}
+
 function parsePolishNumber(raw: string): number {
-  const cleaned = raw
-    .replace(/[^\d,.-]/g, '')
-    .replace(/\s+/g, '');
-  if (!cleaned) return 0;
-  // Handle European comma decimal e.g. -1234,56
-  const normalized =
-    cleaned.includes(',') && (!cleaned.includes('.') || cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.'))
-      ? cleaned.replace(/\./g, '').replace(',', '.')
-      : cleaned.replace(/,/g, '');
+  // Strip currency symbols/codes and spaces (including NBSP), keep digits, separators, leading sign
+  const stripped = raw
+    .replace(/\b(PLN|USD|EUR|GBP|CHF|ZŁ|ZL)\b/gi, '')
+    .replace(/[\s\u00A0$€£]/g, '')
+    .trim();
+  if (!stripped || !/^[+-]?\d[\d.,]*$/.test(stripped)) {
+    return 0;
+  }
+  const hasComma = stripped.includes(',');
+  const hasDot = stripped.includes('.');
+  let normalized: string;
+  if (hasComma && (!hasDot || stripped.lastIndexOf(',') > stripped.lastIndexOf('.'))) {
+    // European decimal comma (e.g. -1.234,56 or -1234,56)
+    const parts = stripped.replace(/\./g, '').split(',');
+    if (parts.length > 2) return 0;
+    normalized = parts.join('.');
+  } else {
+    // US decimal dot (e.g. -1,234.56 or -1234.56)
+    const parts = stripped.replace(/,/g, '').split('.');
+    if (parts.length > 2) return 0;
+    normalized = parts.join('.');
+  }
   const val = Number.parseFloat(normalized);
   return Number.isFinite(val) ? Math.abs(val) : 0;
+}
+
+function parseCurrencyCode(raw: string | undefined): 'PLN' | 'USD' | 'EUR' | 'GBP' | null {
+  if (!raw) return null;
+  const upper = raw.toUpperCase().trim();
+  if (upper === 'PLN' || upper === 'USD' || upper === 'EUR' || upper === 'GBP') {
+    return upper;
+  }
+  return null;
+}
+
+function extractIsoDate(raw: string): string {
+  const trimmed = raw.trim();
+  // YYYY-MM-DD or YYYY-MM-DD HH:MM:SS
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+  // DD.MM.YYYY or DD-MM-YYYY (common in PKO BP / ING / mBank)
+  const plMatch = /^(\d{2})[.-](\d{2})[.-](\d{4})/.exec(trimmed);
+  if (plMatch) {
+    return `${plMatch[3]}-${plMatch[2]}-${plMatch[1]}`;
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
+function isHeaderCandidate(normalizedHeaders: string[]): boolean {
+  if (normalizedHeaders.length < 2) return false;
+  const hasDate = normalizedHeaders.some((h) => h.includes('data') || h.includes('date'));
+  const hasDesc = normalizedHeaders.some((h) =>
+    ['opis', 'tytul', 'merchant', 'description', 'kontrahent', 'vendor', 'odbiorca'].some((k) =>
+      h.includes(k)
+    )
+  );
+  const hasAmount = normalizedHeaders.some((h) =>
+    ['kwota', 'amount', 'charged', 'obciazenie', 'wartosc'].some((k) => h.includes(k))
+  );
+  return (hasDate && (hasDesc || hasAmount)) || (hasDesc && hasAmount);
 }
 
 export function analyzeBankCsv(
@@ -134,87 +211,179 @@ export function analyzeBankCsv(
     };
   }
 
-  const headerLine = normalizedLines[0] ?? '';
-  const delimiter = headerLine.split(';').length > headerLine.split(',').length ? ';' : ',';
-  const headers = splitCsvLine(headerLine, delimiter).map((h) => h.toLowerCase());
+  // Locate header row (handles mBank/ING/PKO BP exports with preamble metadata lines)
+  let headerRowIdx = 0;
+  for (let i = 0; i < Math.min(normalizedLines.length - 1, 15); i++) {
+    const line = normalizedLines[i] ?? '';
+    const delim = detectDelimiter(line);
+    const cols = splitCsvLine(line, delim).map(normalizeHeaderToken);
+    if (isHeaderCandidate(cols)) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+
+  const headerLine = normalizedLines[headerRowIdx] ?? '';
+  const delimiter = detectDelimiter(headerLine);
+  const headers = splitCsvLine(headerLine, delimiter).map(normalizeHeaderToken);
 
   let bankFormat = 'Uniwersalny CSV';
-  if (headers.some((h) => h.includes('data księgowania') || h.includes('opis operacji'))) {
+  if (
+    headers.some(
+      (h) =>
+        h.includes('data ksiegowania') ||
+        h.includes('data operacji') ||
+        h.includes('opis operacji') ||
+        h.includes('dane kontrahenta')
+    )
+  ) {
     bankFormat = 'mBank / ING / PKO BP (PL)';
-  } else if (headers.some((h) => h.includes('started date') || h.includes('completed date'))) {
+  } else if (
+    headers.some(
+      (h) =>
+        h.includes('started date') ||
+        h.includes('completed date') ||
+        h.includes('date started') ||
+        h.includes('date completed')
+    )
+  ) {
     bankFormat = 'Revolut Business';
-  } else if (headers.some((h) => h.includes('merchant') && h.includes('charged_pln'))) {
+  } else if (headers.some((h) => h.includes('merchant') && h.includes('charged pln'))) {
     bankFormat = 'SubRadar / Karta Firmowa CSV';
   }
 
-  const findCol = (candidates: string[], fallback: number): number => {
+  const findCol = (candidates: string[], fallback: number, exclude: number[] = []): number => {
     for (const candidate of candidates) {
-      const idx = headers.findIndex((h) => h.includes(candidate));
+      const idx = headers.findIndex((h, i) => !exclude.includes(i) && h.includes(candidate));
       if (idx >= 0) return idx;
     }
     return fallback;
   };
 
-  const dateIdx = findCol(['data', 'date'], 0);
-  const descIdx = findCol(['opis', 'tytuł', 'merchant', 'description', 'kontrahent', 'vendor'], 1);
-  const amountOrigIdx = findCol(['kwota_orig', 'original', 'amount_orig', 'kwota waluta'], -1);
-  const currencyIdx = findCol(['waluta', 'currency'], -1);
-  const amountPlnIdx = findCol(['charged_pln', 'kwota_pln', 'kwota', 'amount', 'obciążenie'], 2);
+  const dateIdx = findCol(['data ksiegowania', 'data operacji', 'date completed', 'completed date', 'date started', 'started date', 'data', 'date'], 0);
+  const descIdx = findCol(['opis operacji', 'opis transakcji', 'opis', 'tytul', 'merchant', 'description', 'dane kontrahenta', 'kontrahent', 'vendor'], 1);
+  const stateIdx = findCol(['state', 'status'], -1);
 
-  const existingLower = existingVendorNames.map((n) => n.toLowerCase());
+  const amountOrigIdx = findCol(['kwota orig', 'orig amount', 'original amount', 'amount orig', 'kwota waluta', 'kwota w walucie'], -1);
+  const origCurrencyIdx = findCol(['orig currency', 'waluta orig', 'waluta operacji', 'waluta', 'currency'], -1);
+  const paymentCurrencyIdx = findCol(['payment currency', 'waluta rachunku'], -1, origCurrencyIdx >= 0 ? [origCurrencyIdx] : []);
+
+  // Explicit PLN settlement column (distinct from generic foreign-currency amount)
+  const explicitPlnIdx = findCol(
+    ['charged pln', 'kwota pln', 'kwota w pln', 'obciazenie pln'],
+    -1,
+    amountOrigIdx >= 0 ? [amountOrigIdx] : []
+  );
+  const genericAmountIdx = findCol(
+    ['total amount', 'kwota transakcji', 'kwota', 'amount', 'obciazenie'],
+    2,
+    amountOrigIdx >= 0 ? [amountOrigIdx] : []
+  );
+
+  // Build normalized existing vendor lookup + fingerprint lookup to prevent false prefix matches
+  const existingExactLower = new Set(existingVendorNames.map((n) => n.trim().toLowerCase()));
+  const existingMatchedVendors = new Set<string>();
+  for (const name of existingVendorNames) {
+    const matchedFp = SAAS_FINGERPRINTS.find((f) => f.pattern.test(name));
+    if (matchedFp) {
+      existingMatchedVendors.add(matchedFp.vendorName);
+    }
+  }
+
   const byVendor = new Map<string, DetectedVendorCharge>();
 
   let rowsParsed = 0;
   let saasTransactionsMatched = 0;
 
-  for (let i = 1; i < normalizedLines.length; i++) {
+  for (let i = headerRowIdx + 1; i < normalizedLines.length; i++) {
     const cols = splitCsvLine(normalizedLines[i] ?? '', delimiter);
     if (cols.length < 2) continue;
     rowsParsed++;
 
-    const rawDate = (cols[dateIdx] ?? '').slice(0, 10) || new Date().toISOString().slice(0, 10);
-    const description = cols[descIdx] ?? cols.join(' ');
+    // Skip failed/reverted/declined card transactions (e.g. Revolut State column)
+    if (stateIdx >= 0) {
+      const stateVal = (cols[stateIdx] ?? '').trim().toUpperCase();
+      if (stateVal && ['FAILED', 'REVERTED', 'DECLINED', 'CANCELLED', 'PENDING'].includes(stateVal)) {
+        continue;
+      }
+    }
+
+    const rawDate = extractIsoDate(cols[dateIdx] ?? '');
+    // Some Polish banks split merchant across Opis + Kontrahent; fall back cleanly
+    const primaryDesc = (cols[descIdx] ?? '').trim();
+    const description = primaryDesc || cols.join(' ');
     const fp = SAAS_FINGERPRINTS.find((f) => f.pattern.test(description));
     if (!fp) continue;
 
+    const origCurr = parseCurrencyCode(origCurrencyIdx >= 0 ? cols[origCurrencyIdx] : undefined);
+    const payCurr = parseCurrencyCode(paymentCurrencyIdx >= 0 ? cols[paymentCurrencyIdx] : undefined);
+    const inlineCurrMatch = /\b(USD|EUR|GBP|PLN)\b/i.exec(cols[genericAmountIdx] ?? '');
+    const inlineCurr = parseCurrencyCode(inlineCurrMatch?.[1]);
+    const currency: 'PLN' | 'USD' | 'EUR' | 'GBP' = origCurr ?? payCurr ?? inlineCurr ?? 'PLN';
+
+    const origRaw = amountOrigIdx >= 0 ? parsePolishNumber(cols[amountOrigIdx] ?? '0') : 0;
+    const explicitPlnRaw = explicitPlnIdx >= 0 ? parsePolishNumber(cols[explicitPlnIdx] ?? '0') : 0;
+    const genericAmtRaw = genericAmountIdx >= 0 ? parsePolishNumber(cols[genericAmountIdx] ?? '0') : 0;
+
+    // Determine whether we have an actual PLN settlement column vs single-currency amount
+    const hasPlnSettlement =
+      explicitPlnIdx >= 0 ||
+      (amountOrigIdx >= 0 && genericAmountIdx >= 0 && (payCurr === 'PLN' || payCurr === null));
+
+    let originalAmount = 0;
+    let chargedPln = 0;
+
+    if (hasPlnSettlement) {
+      const plnRaw = explicitPlnIdx >= 0 ? explicitPlnRaw : genericAmtRaw;
+      if (origRaw > 0) {
+        originalAmount = origRaw;
+        const nbpFair = toPln(originalAmount, currency);
+        chargedPln = plnRaw > 0 ? plnRaw : nbpFair;
+      } else if (plnRaw > 0) {
+        chargedPln = plnRaw;
+        originalAmount =
+          currency === 'PLN'
+            ? plnRaw
+            : Math.round((plnRaw / (NBP_FX_RATES[currency] ?? 1)) * 100) / 100;
+      }
+    } else {
+      // Single amount column denominated in `currency` (e.g., Revolut USD statement or ING EUR account)
+      const amt = origRaw > 0 ? origRaw : genericAmtRaw;
+      if (amt > 0) {
+        originalAmount = amt;
+        chargedPln = toPln(originalAmount, currency);
+      }
+    }
+
+    // Ignore zero / malformed / non-numeric rows so preview & commit never fail Zod validation
+    if (originalAmount <= 0 || chargedPln <= 0) {
+      continue;
+    }
+
     saasTransactionsMatched++;
 
-    const rawCurr = (currencyIdx >= 0 ? cols[currencyIdx] : 'PLN')?.toUpperCase().trim() || 'PLN';
-    const currency: 'PLN' | 'USD' | 'EUR' | 'GBP' =
-      rawCurr === 'USD' || rawCurr === 'EUR' || rawCurr === 'GBP' ? rawCurr : 'PLN';
-
-    const chargedPlnRaw = parsePolishNumber(cols[amountPlnIdx] ?? '0');
-    const origRaw =
-      amountOrigIdx >= 0 ? parsePolishNumber(cols[amountOrigIdx] ?? '0') : chargedPlnRaw;
-
-    const originalAmount =
-      amountOrigIdx >= 0 && origRaw > 0
-        ? origRaw
-        : currency === 'PLN'
-          ? chargedPlnRaw
-          : Math.round((chargedPlnRaw / (NBP_FX_RATES[currency] ?? 1)) * 100) / 100;
-
     const nbpFairPln = toPln(originalAmount, currency);
-    const chargedPln = chargedPlnRaw > 0 ? chargedPlnRaw : nbpFairPln;
     const fxSpreadLossPln =
       currency !== 'PLN' && chargedPln > nbpFairPln
         ? Math.round((chargedPln - nbpFairPln) * 100) / 100
         : 0;
 
-    const alreadyTracked = existingLower.some(
-      (ex) =>
-        ex.includes(fp.vendorName.toLowerCase().split(' ')[0] ?? '') ||
-        fp.vendorName.toLowerCase().includes(ex.split(' ')[0] ?? '')
-    );
+    const alreadyTracked =
+      existingMatchedVendors.has(fp.vendorName) ||
+      existingExactLower.has(fp.vendorName.toLowerCase());
 
     const existing = byVendor.get(fp.vendorName);
     if (existing) {
       existing.occurrences += 1;
-      existing.originalAmount = originalAmount;
-      existing.chargedPln = chargedPln;
-      existing.nbpFairPln = nbpFairPln;
       existing.fxSpreadLossPln = Math.round((existing.fxSpreadLossPln + fxSpreadLossPln) * 100) / 100;
-      if (rawDate > existing.lastDate) existing.lastDate = rawDate;
+      // Only update latest run-rate amount/currency when this row is newer or same date (handles newest-first exports!)
+      if (rawDate >= existing.lastDate) {
+        existing.lastDate = rawDate;
+        existing.currency = currency;
+        existing.originalAmount = originalAmount;
+        existing.chargedPln = chargedPln;
+        existing.nbpFairPln = nbpFairPln;
+      }
       if (!existing.rawDescriptions.includes(description)) {
         existing.rawDescriptions.push(description);
       }

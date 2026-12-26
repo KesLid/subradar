@@ -50,7 +50,7 @@ dashboardRouter.get('/summary', (req, res) => {
       FROM license_assignments l
       JOIN employees e ON e.id = l.employee_id
       JOIN subscriptions s ON s.id = l.subscription_id
-      WHERE l.org_id = ? AND l.status != 'REVOKED' AND (l.status = 'INACTIVE_ZOMBIE' OR e.status != 'ACTIVE')
+      WHERE l.org_id = ? AND l.status != 'REVOKED' AND s.status != 'CANCELLED' AND (l.status = 'INACTIVE_ZOMBIE' OR e.status != 'ACTIVE')
     `)
     .all(orgId) as Array<{
       id: string;
@@ -153,15 +153,34 @@ dashboardRouter.get('/summary', (req, res) => {
     }
 
     const notice = calculateNoticeWindow(sub.renewal_date, sub.notice_period_days);
-    if (sub.auto_renew && (notice.urgency === 'CRITICAL' || notice.urgency === 'WARNING')) {
+    if (
+      sub.auto_renew &&
+      (notice.urgency === 'CRITICAL' ||
+        notice.urgency === 'WARNING' ||
+        (notice.urgency === 'EXPIRED_LOCKED' && notice.daysUntilRenewal >= 0))
+    ) {
       upcomingTrapsCount += 1;
       if (notice.urgency === 'CRITICAL') {
+        const timingText =
+          notice.daysUntilNoticeCutoff === 0
+            ? `dzisiaj (${notice.noticeCutoffDate})`
+            : `za ${notice.daysUntilNoticeCutoff} dni (${notice.noticeCutoffDate})`;
         alerts.push({
           id: `alt_ren_${sub.id}`,
           type: 'RENEWAL_TRAP',
           severity: 'CRITICAL',
           title: `Pułapka auto-odnowienia: ${sub.vendor_name}`,
-          detail: `Ostateczny termin wypowiedzenia za ${notice.daysUntilNoticeCutoff} dni (${notice.noticeCutoffDate}). Potem blokada na kolejny rok.`,
+          detail: `Ostateczny termin wypowiedzenia ${timingText}. Potem blokada na kolejny rok.`,
+          impactPlnAnnual: Math.round(sub.amount_pln_monthly * 12),
+          targetTab: 'renewals',
+        });
+      } else if (notice.urgency === 'EXPIRED_LOCKED') {
+        alerts.push({
+          id: `alt_ren_${sub.id}`,
+          type: 'RENEWAL_TRAP',
+          severity: 'CRITICAL',
+          title: `Przekroczony termin wypowiedzenia: ${sub.vendor_name}`,
+          detail: `Okno wypowiedzenia minęło (${notice.noticeCutoffDate}), odnowienie ${notice.renewalDate}. Eskaluj natychmiast do opiekuna handlowego.`,
           impactPlnAnnual: Math.round(sub.amount_pln_monthly * 12),
           targetTab: 'renewals',
         });
@@ -234,6 +253,22 @@ dashboardRouter.get('/summary', (req, res) => {
   const severityRank = { CRITICAL: 0, HIGH: 1, MEDIUM: 2 };
   alerts.sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || b.impactPlnAnnual - a.impactPlnAnnual);
 
+  const monthlyReclaimed = revokedSavingsRow?.monthly_reclaimed ?? 0;
+  const effectiveHistory =
+    history.length > 0
+      ? history
+      : monthlySpendPln > 0 || monthlyReclaimed > 0
+        ? [
+            {
+              month_key: new Date().toISOString().slice(0, 7),
+              total_pln: Math.round(monthlySpendPln),
+              shadow_it_pln: Math.round(shadowItMonthlyPln),
+              fx_loss_pln: Math.round(fxSpreadLossMonthly),
+              reclaimed_pln: Math.round(monthlyReclaimed),
+            },
+          ]
+        : [];
+
   res.json({
     kpis: {
       monthlySpendPln: Math.round(monthlySpendPln),
@@ -241,7 +276,7 @@ dashboardRouter.get('/summary', (req, res) => {
       spendPerEmployeePln: Math.round(monthlySpendPln / Math.max(1, org?.employee_count ?? 1)),
       activeSubscriptionsCount: subs.length,
       totalSavingsOpportunityAnnualPln,
-      reclaimedAnnualPln: Math.round((revokedSavingsRow?.monthly_reclaimed ?? 0) * 12),
+      reclaimedAnnualPln: Math.round(monthlyReclaimed * 12),
       savingsBreakdown: {
         unusedSeatsAnnualPln: unusedAnnual,
         negotiationAnnualPln: negAnnual,
@@ -256,7 +291,7 @@ dashboardRouter.get('/summary', (req, res) => {
     byDepartment: Array.from(byDepartment.values()).sort((a, b) => b.monthlyPln - a.monthlyPln),
     byCurrency: Array.from(byCurrency.values()).sort((a, b) => b.monthlyPln - a.monthlyPln),
     overlaps,
-    history,
+    history: effectiveHistory,
     alerts: alerts.slice(0, 8),
   });
 });

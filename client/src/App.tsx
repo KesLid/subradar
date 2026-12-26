@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AppShell } from './components/AppShell';
-import { apiRequest } from './lib/api';
+import { ApiError, apiRequest, normalizeOrganization } from './lib/api';
 import { AccountingView } from './pages/AccountingView';
 import { AuthModal } from './pages/AuthModal';
 import { DashboardView } from './pages/DashboardView';
@@ -22,18 +22,51 @@ export function App() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [user, setUser] = useState<User | null>(null);
   const [organization, setOrganization] = useState<Organization | null>(null);
-  const [fxRates, setFxRates] = useState<Record<string, number>>({ USD: 3.98, EUR: 4.28 });
+  const [fxRates, setFxRates] = useState<Record<string, number>>({
+    PLN: 1,
+    USD: 3.98,
+    EUR: 4.28,
+    GBP: 5.02,
+  });
 
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register' | null>(null);
   const [demoLoading, setDemoLoading] = useState(false);
+  const [demoError, setDemoError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const clearSessionState = useCallback(() => {
+    setUser(null);
+    setOrganization(null);
+    setSummary(null);
+    setSubscriptions([]);
+    setWorkspaceError(null);
+  }, []);
+
+  const refreshSession = useCallback(async () => {
+    try {
+      const res = await apiRequest<{
+        user: User;
+        organization: Organization;
+        fxRates: Record<string, number>;
+      }>('/api/auth/me');
+      setUser(res.user);
+      setOrganization(normalizeOrganization(res.organization));
+      if (res.fxRates) setFxRates(res.fxRates);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearSessionState();
+      }
+    }
+  }, [clearSessionState]);
 
   const loadWorkspaceData = useCallback(async () => {
     setDataLoading(true);
+    setWorkspaceError(null);
     try {
       const [sumRes, subRes] = await Promise.all([
         apiRequest<DashboardSummary>('/api/dashboard/summary'),
@@ -41,10 +74,20 @@ export function App() {
       ]);
       setSummary(sumRes);
       setSubscriptions(subRes.subscriptions);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearSessionState();
+        return;
+      }
+      setWorkspaceError(
+        err instanceof Error
+          ? err.message
+          : 'Nie udało się załadować danych organizacji. Spróbuj odświeżyć.'
+      );
     } finally {
       setDataLoading(false);
     }
-  }, []);
+  }, [clearSessionState]);
 
   useEffect(() => {
     apiRequest<{
@@ -54,7 +97,7 @@ export function App() {
     }>('/api/auth/me')
       .then((res) => {
         setUser(res.user);
-        setOrganization(res.organization);
+        setOrganization(normalizeOrganization(res.organization));
         if (res.fxRates) setFxRates(res.fxRates);
       })
       .catch(() => {
@@ -65,32 +108,40 @@ export function App() {
 
   useEffect(() => {
     if (user) {
-      loadWorkspaceData();
+      void loadWorkspaceData();
     }
   }, [user, loadWorkspaceData]);
 
   async function handleLaunchDemo(role: 'ADMIN' | 'FINANCE' | 'IT_SECURITY' = 'ADMIN') {
     setDemoLoading(true);
+    setDemoError(null);
     try {
       const res = await apiRequest<{ user: User; organization: Organization }>('/api/auth/demo', {
         method: 'POST',
         body: JSON.stringify({ role }),
       });
       setUser(res.user);
-      setOrganization(res.organization);
+      setOrganization(normalizeOrganization(res.organization));
       setAuthModalMode(null);
       setActiveTab('dashboard');
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Nie udało się uruchomić środowiska demo.';
+      setDemoError(msg);
+      throw err;
     } finally {
       setDemoLoading(false);
     }
   }
 
   async function handleLogout() {
-    await apiRequest('/api/auth/logout', { method: 'POST' });
-    setUser(null);
-    setOrganization(null);
-    setSummary(null);
-    setSubscriptions([]);
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session state even if server request fails
+    } finally {
+      clearSessionState();
+    }
   }
 
   if (bootstrapping) {
@@ -105,17 +156,30 @@ export function App() {
     return (
       <>
         <LandingPage
-          onLaunchDemo={handleLaunchDemo}
-          onOpenAuth={(mode) => setAuthModalMode(mode)}
+          onLaunchDemo={async (role) => {
+            try {
+              await handleLaunchDemo(role);
+            } catch {
+              // Error already captured in demoError state
+            }
+          }}
+          onOpenAuth={(mode) => {
+            setDemoError(null);
+            setAuthModalMode(mode);
+          }}
           demoLoading={demoLoading}
+          demoError={demoError}
+          onDismissDemoError={() => setDemoError(null)}
         />
         {authModalMode && (
           <AuthModal
             initialMode={authModalMode}
+            demoLoading={demoLoading}
             onClose={() => setAuthModalMode(null)}
             onAuthenticated={(u, org) => {
+              setDemoError(null);
               setUser(u);
-              setOrganization(org);
+              setOrganization(normalizeOrganization(org));
               setAuthModalMode(null);
               setActiveTab('dashboard');
             }}
@@ -134,6 +198,8 @@ export function App() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       onLogout={handleLogout}
+      workspaceError={workspaceError}
+      onRetryWorkspace={loadWorkspaceData}
       badges={{
         renewals: summary?.kpis.upcomingTrapsCount,
         zombies: summary?.kpis.zombieSeatsCount,
@@ -142,7 +208,13 @@ export function App() {
       }}
     >
       {activeTab === 'dashboard' && (
-        <DashboardView data={summary} loading={dataLoading} onNavigate={setActiveTab} />
+        <DashboardView
+          data={summary}
+          loading={dataLoading}
+          error={workspaceError}
+          onRetry={loadWorkspaceData}
+          onNavigate={setActiveTab}
+        />
       )}
       {activeTab === 'subscriptions' && (
         <SubscriptionsView
@@ -151,7 +223,9 @@ export function App() {
           onRefresh={loadWorkspaceData}
         />
       )}
-      {activeTab === 'renewals' && <RenewalsView subscriptions={subscriptions} />}
+      {activeTab === 'renewals' && (
+        <RenewalsView subscriptions={subscriptions} onNavigate={setActiveTab} />
+      )}
       {activeTab === 'people' && (
         <PeopleView userRole={user.role} onGlobalRefresh={loadWorkspaceData} />
       )}
@@ -162,7 +236,11 @@ export function App() {
         <AccountingView userRole={user.role} onGlobalRefresh={loadWorkspaceData} />
       )}
       {activeTab === 'security' && (
-        <SecurityView currentUserId={user.id} userRole={user.role} />
+        <SecurityView
+          currentUserId={user.id}
+          userRole={user.role}
+          onCurrentUserRoleChanged={refreshSession}
+        />
       )}
     </AppShell>
   );

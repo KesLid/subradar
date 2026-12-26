@@ -18,10 +18,18 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom'],
-          charts: ['recharts'],
-          icons: ['lucide-react'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (/[/\\]node_modules[/\\](react|react-dom|scheduler)[/\\]/.test(id)) {
+            return 'react';
+          }
+          if (/[/\\]node_modules[/\\](recharts|d3-[^/\\]+)[/\\]/.test(id)) {
+            return 'charts';
+          }
+          if (/[/\\]node_modules[/\\]lucide-react[/\\]/.test(id)) {
+            return 'icons';
+          }
+          return undefined;
         },
       },
     },

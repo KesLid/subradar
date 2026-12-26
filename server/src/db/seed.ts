@@ -1,4 +1,4 @@
-import { getDb } from './database.js';
+import { getDb, withTransaction } from './database.js';
 import { normalizeMonthlyPln } from '../config.js';
 import { hashPassword, newId } from '../services/security.js';
 import { writeAuditLog } from '../services/audit.js';
@@ -14,14 +14,15 @@ function daysFromToday(offsetDays: number): string {
 }
 
 export function seedDemoWorkspaceIfEmpty(): void {
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT id FROM organizations WHERE id = ?')
-    .get(DEMO_ORG_ID) as { id: string } | undefined;
+  withTransaction(() => {
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id FROM organizations WHERE id = ?')
+      .get(DEMO_ORG_ID) as { id: string } | undefined;
 
-  if (existing) {
-    return;
-  }
+    if (existing) {
+      return;
+    }
 
   // NIP 5261040828 passes official Polish modulo-11 NIP validation
   db.prepare(`
@@ -686,5 +687,6 @@ export function seedDemoWorkspaceIfEmpty(): void {
     details: { missingCount: 5, deadline: 'JPK_V7M (25. dzień miesiąca)' },
     ipAddress: '10.24.0.42',
     severity: 'WARN',
+  });
   });
 }

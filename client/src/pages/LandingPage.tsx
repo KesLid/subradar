@@ -10,6 +10,7 @@ import {
   Building2,
   Coins,
   FileWarning,
+  X,
 } from 'lucide-react';
 import { formatPln } from '../lib/api';
 
@@ -17,9 +18,17 @@ interface LandingPageProps {
   onLaunchDemo: (role?: 'ADMIN' | 'FINANCE' | 'IT_SECURITY') => Promise<void>;
   onOpenAuth: (mode: 'login' | 'register') => void;
   demoLoading: boolean;
+  demoError?: string | null;
+  onDismissDemoError?: () => void;
 }
 
-export function LandingPage({ onLaunchDemo, onOpenAuth, demoLoading }: LandingPageProps) {
+export function LandingPage({
+  onLaunchDemo,
+  onOpenAuth,
+  demoLoading,
+  demoError,
+  onDismissDemoError,
+}: LandingPageProps) {
   const [employees, setEmployees] = useState(65);
   const [monthlySaasPln, setMonthlySaasPln] = useState(55000);
   const [foreignCardPct, setForeignCardPct] = useState(75);
@@ -83,6 +92,24 @@ export function LandingPage({ onLaunchDemo, onOpenAuth, demoLoading }: LandingPa
           </div>
         </div>
       </header>
+
+      {demoError && (
+        <div className="border-b border-red-200 bg-red-50">
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-6 py-2.5 text-xs font-medium text-red-700">
+            <span>{demoError}</span>
+            {onDismissDemoError && (
+              <button
+                type="button"
+                onClick={onDismissDemoError}
+                className="rounded p-0.5 text-red-700 hover:bg-red-100"
+                aria-label="Zamknij komunikat błędu"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Hero: asymmetric editorial split with live financial calculator */}
       <section className="border-b border-[#D9E2EC] bg-white">
@@ -434,14 +461,15 @@ export function LandingPage({ onLaunchDemo, onOpenAuth, demoLoading }: LandingPa
               </div>
               <button
                 type="button"
+                disabled={demoLoading}
                 onClick={() => onLaunchDemo('ADMIN')}
-                className={`mt-8 w-full rounded-lg px-4 py-2.5 text-sm font-semibold ${
+                className={`mt-8 w-full rounded-lg px-4 py-2.5 text-sm font-semibold disabled:opacity-60 ${
                   tier.featured
                     ? 'bg-white text-[#0B3B38] hover:bg-teal-50'
                     : 'border border-[#D9E2EC] bg-[#F6F8FA] text-[#0F172A] hover:bg-[#EDF1F5]'
                 }`}
               >
-                Przetestuj w środowisku demo
+                {demoLoading ? 'Uruchamianie demo...' : 'Przetestuj w środowisku demo'}
               </button>
             </div>
           ))}

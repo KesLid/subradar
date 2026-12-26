@@ -14,7 +14,9 @@ const rolePatchSchema = z.object({
 securityRouter.get('/overview', (req, res) => {
   const db = getDb();
   const orgId = req.authUser!.orgId;
-  const severity = typeof req.query.severity === 'string' ? req.query.severity : '';
+  const rawSeverity = typeof req.query.severity === 'string' ? req.query.severity.trim().toUpperCase() : '';
+  const severity = ['INFO', 'WARN', 'SECURITY'].includes(rawSeverity) ? rawSeverity : '';
+  const nowIso = new Date().toISOString();
 
   const users = db
     .prepare(`
@@ -27,23 +29,23 @@ securityRouter.get('/overview', (req, res) => {
     .prepare(`
       SELECT COUNT(*) AS count
       FROM sessions
-      WHERE org_id = ? AND revoked_at IS NULL AND expires_at > datetime('now')
+      WHERE org_id = ? AND revoked_at IS NULL AND expires_at > ?
     `)
-    .get(orgId) as { count: number };
+    .get(orgId, nowIso) as { count: number };
 
   const auditLogs = severity
     ? db
         .prepare(`
           SELECT * FROM audit_logs
           WHERE org_id = ? AND severity = ?
-          ORDER BY created_at DESC LIMIT 60
+          ORDER BY created_at DESC, rowid DESC LIMIT 60
         `)
         .all(orgId, severity)
     : db
         .prepare(`
           SELECT * FROM audit_logs
           WHERE org_id = ?
-          ORDER BY created_at DESC LIMIT 60
+          ORDER BY created_at DESC, rowid DESC LIMIT 60
         `)
         .all(orgId);
 
@@ -138,13 +140,14 @@ securityRouter.patch('/users/:id/role', requireRole('ADMIN'), (req, res) => {
 
 securityRouter.post('/sessions/revoke-all', (req, res) => {
   const db = getDb();
+  const nowIso = new Date().toISOString();
   const result = db
     .prepare(`
       UPDATE sessions
       SET revoked_at = datetime('now')
-      WHERE user_id = ? AND id != ? AND revoked_at IS NULL
+      WHERE user_id = ? AND id != ? AND revoked_at IS NULL AND expires_at > ?
     `)
-    .run(req.authUser!.id, req.authUser!.sessionId);
+    .run(req.authUser!.id, req.authUser!.sessionId, nowIso);
 
   writeAuditLog({
     orgId: req.authUser!.orgId,

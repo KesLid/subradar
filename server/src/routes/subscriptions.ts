@@ -10,45 +10,63 @@ import {
   generateContractLetter,
   generateRenewalIcs,
 } from '../services/benchmarks.js';
-import { newId } from '../services/security.js';
+import { isValidIsoDate, newId } from '../services/security.js';
 
 export const subscriptionsRouter = Router();
 subscriptionsRouter.use(requireAuth);
 
-const createSubSchema = z.object({
-  vendorName: z.string().trim().min(2).max(120),
-  category: z.string().trim().min(2).max(80),
-  department: z.string().trim().min(2).max(60),
-  ownerName: z.string().trim().min(2).max(100),
-  ownerEmail: z.string().trim().email(),
-  billingCycle: z.enum(['MONTHLY', 'QUARTERLY', 'ANNUAL']),
-  amountOriginal: z.number().positive().max(10_000_000),
-  currency: z.enum(['PLN', 'USD', 'EUR', 'GBP']),
-  seatsPurchased: z.number().int().min(1).max(100_000),
-  seatsActive: z.number().int().min(0).max(100_000),
-  renewalDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  noticePeriodDays: z.number().int().min(0).max(365).default(30),
-  autoRenew: z.boolean().default(true),
-  isShadowIt: z.boolean().default(false),
-  paymentMethod: z.string().trim().min(2).max(80).default('Karta firmowa PLN (spread FX)'),
-  vendorCountry: z.string().trim().min(2).max(60).default('USA'),
-  vatScheme: z.enum(['KSEF_PL_23', 'IMPORT_USLUG_UE', 'IMPORT_USLUG_NON_UE']).default('IMPORT_USLUG_NON_UE'),
-  invoiceStatus: z.enum(['OK', 'BRAK_FAKTURY', 'DO_ROZLICZENIA']).default('DO_ROZLICZENIA'),
-  contractNotes: z.string().max(1000).optional().default(''),
-});
+const isoDateSchema = z
+  .string()
+  .trim()
+  .refine(isValidIsoDate, 'Nieprawidłowa data odnowienia (wymagany poprawny kalendarzowy format RRRR-MM-DD).');
+
+const createSubSchema = z
+  .object({
+    vendorName: z.string().trim().min(2, 'Nazwa dostawcy musi mieć min. 2 znaki.').max(120),
+    category: z.string().trim().min(2, 'Kategoria musi mieć min. 2 znaki.').max(80),
+    department: z.string().trim().min(2, 'Dział musi mieć min. 2 znaki.').max(60),
+    ownerName: z.string().trim().min(2, 'Właściciel musi mieć min. 2 znaki.').max(100),
+    ownerEmail: z.string().trim().email('Nieprawidłowy adres e-mail właściciela.').toLowerCase(),
+    billingCycle: z.enum(['MONTHLY', 'QUARTERLY', 'ANNUAL']),
+    amountOriginal: z.number().positive('Kwota subskrypcji musi być większa od 0.').max(10_000_000),
+    currency: z.enum(['PLN', 'USD', 'EUR', 'GBP']),
+    seatsPurchased: z.number().int().min(1, 'Liczba wykupionych licencji musi wynosić min. 1.').max(100_000),
+    seatsActive: z.number().int().min(0, 'Liczba aktywnych licencji nie może być ujemna.').max(100_000),
+    renewalDate: isoDateSchema,
+    noticePeriodDays: z.number().int().min(0).max(365).default(30),
+    autoRenew: z.boolean().default(true),
+    isShadowIt: z.boolean().default(false),
+    paymentMethod: z.string().trim().min(2).max(80).default('Karta firmowa PLN (spread FX)'),
+    vendorCountry: z.string().trim().min(2).max(60).default('USA'),
+    vatScheme: z.enum(['KSEF_PL_23', 'IMPORT_USLUG_UE', 'IMPORT_USLUG_NON_UE']).default('IMPORT_USLUG_NON_UE'),
+    invoiceStatus: z.enum(['OK', 'BRAK_FAKTURY', 'DO_ROZLICZENIA']).default('DO_ROZLICZENIA'),
+    contractNotes: z.string().max(1000).optional().default(''),
+  })
+  .refine((data) => data.seatsActive <= data.seatsPurchased, {
+    message: 'Liczba aktywnych licencji nie może przekraczać liczby wykupionych licencji.',
+    path: ['seatsActive'],
+  });
 
 const updateSubSchema = z.object({
+  vendorName: z.string().trim().min(2).max(120).optional(),
+  category: z.string().trim().min(2).max(80).optional(),
+  department: z.string().trim().min(2).max(60).optional(),
+  ownerName: z.string().trim().min(2).max(100).optional(),
+  ownerEmail: z.string().trim().email('Nieprawidłowy adres e-mail właściciela.').toLowerCase().optional(),
+  paymentMethod: z.string().trim().min(2).max(80).optional(),
+  vendorCountry: z.string().trim().min(2).max(60).optional(),
+  vatScheme: z.enum(['KSEF_PL_23', 'IMPORT_USLUG_UE', 'IMPORT_USLUG_NON_UE']).optional(),
   seatsPurchased: z.number().int().min(1).max(100_000).optional(),
   seatsActive: z.number().int().min(0).max(100_000).optional(),
   status: z.enum(['ACTIVE', 'AT_RISK', 'UNDER_REVIEW', 'CANCELLED']).optional(),
   autoRenew: z.boolean().optional(),
   isShadowIt: z.boolean().optional(),
   invoiceStatus: z.enum(['OK', 'BRAK_FAKTURY', 'DO_ROZLICZENIA']).optional(),
-  ksefRef: z.string().max(80).nullable().optional(),
+  ksefRef: z.string().trim().max(80).nullable().optional(),
   noticePeriodDays: z.number().int().min(0).max(365).optional(),
-  renewalDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  renewalDate: isoDateSchema.optional(),
   contractNotes: z.string().max(1000).optional(),
-  amountOriginal: z.number().positive().max(10_000_000).optional(),
+  amountOriginal: z.number().positive('Kwota subskrypcji musi być większa od 0.').max(10_000_000).optional(),
   currency: z.enum(['PLN', 'USD', 'EUR', 'GBP']).optional(),
   billingCycle: z.enum(['MONTHLY', 'QUARTERLY', 'ANNUAL']).optional(),
 });
@@ -247,10 +265,28 @@ subscriptionsRouter.patch('/:id', requireRole('ADMIN', 'FINANCE', 'IT_SECURITY')
   const nextCycle = u.billingCycle ?? existing.billing_cycle;
   const nextMonthlyPln = normalizeMonthlyPln(nextAmount, nextCurrency, nextCycle);
   const nextSeatsPurchased = u.seatsPurchased ?? existing.seats_purchased;
+
+  if (u.seatsActive !== undefined && u.seatsActive > nextSeatsPurchased) {
+    res.status(400).json({
+      error: 'Liczba aktywnych licencji nie może przekraczać liczby wykupionych licencji.',
+    });
+    return;
+  }
+
   const nextSeatsActive = Math.min(u.seatsActive ?? existing.seats_active, nextSeatsPurchased);
+  const nextKsefRef =
+    u.ksefRef === undefined ? existing.ksef_ref : u.ksefRef === '' ? null : u.ksefRef;
 
   db.prepare(`
     UPDATE subscriptions SET
+      vendor_name = ?,
+      category = ?,
+      department = ?,
+      owner_name = ?,
+      owner_email = ?,
+      payment_method = ?,
+      vendor_country = ?,
+      vat_scheme = ?,
       seats_purchased = ?,
       seats_active = ?,
       status = ?,
@@ -268,13 +304,21 @@ subscriptionsRouter.patch('/:id', requireRole('ADMIN', 'FINANCE', 'IT_SECURITY')
       updated_at = datetime('now')
     WHERE id = ? AND org_id = ?
   `).run(
+    u.vendorName ?? existing.vendor_name,
+    u.category ?? existing.category,
+    u.department ?? existing.department,
+    u.ownerName ?? existing.owner_name,
+    u.ownerEmail ?? existing.owner_email,
+    u.paymentMethod ?? existing.payment_method,
+    u.vendorCountry ?? existing.vendor_country,
+    u.vatScheme ?? existing.vat_scheme,
     nextSeatsPurchased,
     nextSeatsActive,
     u.status ?? existing.status,
     u.autoRenew !== undefined ? (u.autoRenew ? 1 : 0) : existing.auto_renew,
     u.isShadowIt !== undefined ? (u.isShadowIt ? 1 : 0) : existing.is_shadow_it,
     u.invoiceStatus ?? existing.invoice_status,
-    u.ksefRef !== undefined ? u.ksefRef : existing.ksef_ref,
+    nextKsefRef,
     u.noticePeriodDays ?? existing.notice_period_days,
     u.renewalDate ?? existing.renewal_date,
     u.contractNotes ?? existing.contract_notes,
@@ -357,7 +401,12 @@ subscriptionsRouter.post('/:id/letter', (req, res) => {
 
   const org = db
     .prepare('SELECT name, nip FROM organizations WHERE id = ?')
-    .get(req.authUser!.orgId) as { name: string; nip: string };
+    .get(req.authUser!.orgId) as { name: string; nip: string } | undefined;
+
+  if (!org) {
+    res.status(404).json({ error: 'Nie znaleziono danych organizacji.' });
+    return;
+  }
 
   const notice = calculateNoticeWindow(sub.renewal_date, sub.notice_period_days);
   const bm = findVendorBenchmark(sub.vendor_name);

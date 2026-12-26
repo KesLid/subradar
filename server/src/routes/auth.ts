@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { config, NBP_FX_RATES } from '../config.js';
-import { getDb } from '../db/database.js';
+import { config, NBP_FX_RATES, SESSION_COOKIE_CLEAR_OPTIONS } from '../config.js';
+import { getDb, purgeExpiredSessions, withTransaction } from '../db/database.js';
 import { DEMO_ORG_ID, seedDemoWorkspaceIfEmpty } from '../db/seed.js';
 import { getClientIp, requireAuth } from '../middleware/auth.js';
 import { writeAuditLog } from '../services/audit.js';
@@ -16,6 +16,61 @@ import {
 } from '../services/security.js';
 
 export const authRouter = Router();
+
+// Precomputed dummy scrypt hash used to equalize login timing when an email is not found
+const DUMMY_PASSWORD_HASH = hashPassword('SubRadarTimingEqualizer2026!');
+
+interface OrgDbRow {
+  id: string;
+  name: string;
+  nip: string;
+  industry: string;
+  employee_count: number;
+  fx_spread_pct: number;
+  currency: string;
+}
+
+function formatOrganization(org: OrgDbRow) {
+  return {
+    id: org.id,
+    name: org.name,
+    nip: org.nip,
+    industry: org.industry,
+    employee_count: org.employee_count,
+    employeeCount: org.employee_count,
+    fx_spread_pct: org.fx_spread_pct,
+    currency: org.currency,
+  };
+}
+
+function getOrganizationById(orgId: string) {
+  const db = getDb();
+  const row = db
+    .prepare(
+      'SELECT id, name, nip, industry, employee_count, fx_spread_pct, currency FROM organizations WHERE id = ?'
+    )
+    .get(orgId) as OrgDbRow | undefined;
+  return row ? formatOrganization(row) : null;
+}
+
+const optionalEmployeeCount = z.preprocess(
+  (val) => {
+    if (val === undefined || val === null || val === '') return undefined;
+    if (typeof val === 'string' && val.trim() !== '') return Number(val);
+    return val;
+  },
+  z
+    .number({ message: 'Liczba pracowników musi być liczbą.' })
+    .int('Liczba pracowników musi być liczbą całkowitą.')
+    .min(1, 'Liczba pracowników musi wynosić co najmniej 1.')
+    .max(50000, 'Liczba pracowników nie może przekraczać 50 000.')
+    .default(25)
+);
+
+const optionalIndustry = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z.string().trim().min(2, 'Branża musi mieć min. 2 znaki.').max(80).default('Software House / IT')
+);
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -33,9 +88,9 @@ const registerSchema = z.object({
     .trim()
     .transform((v) => v.replace(/[\s-]/g, ''))
     .refine(validatePolishNip, 'Nieprawidłowy numer NIP (błąd sumy kontrolnej).'),
-  industry: z.string().trim().min(2).max(80).default('Software House / IT'),
-  employeeCount: z.number().int().min(1).max(50000).default(25),
-  fullName: z.string().trim().min(2).max(100),
+  industry: optionalIndustry,
+  employeeCount: optionalEmployeeCount,
+  fullName: z.string().trim().min(2, 'Imię i nazwisko musi mieć min. 2 znaki').max(100),
   email: z.string().trim().email('Nieprawidłowy adres e-mail').toLowerCase(),
   password: z
     .string()
@@ -62,6 +117,7 @@ function createSessionAndSetCookie(
   res: import('express').Response
 ): string {
   const db = getDb();
+  purgeExpiredSessions();
   const { rawToken, tokenHash } = generateSessionToken();
   const sessionId = newId('ses');
   const expiresAt = new Date(Date.now() + config.sessionTtlMs).toISOString();
@@ -72,11 +128,8 @@ function createSessionAndSetCookie(
   `).run(sessionId, userId, orgId, tokenHash, ip.slice(0, 64), userAgent.slice(0, 200), expiresAt);
 
   res.cookie(config.sessionCookieName, rawToken, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: config.cookieSecure,
+    ...SESSION_COOKIE_CLEAR_OPTIONS,
     maxAge: config.sessionTtlMs,
-    path: '/',
   });
 
   return sessionId;
@@ -94,41 +147,58 @@ authRouter.post('/register', authLimiter, (req, res) => {
 
   const data = parsed.data;
   const db = getDb();
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(data.email);
-  if (existing) {
-    res.status(409).json({ error: 'Konto z tym adresem e-mail już istnieje.' });
-    return;
-  }
-
   const orgId = newId('org');
   const userId = newId('usr');
   const ip = getClientIp(req);
   const ua = req.get('user-agent') ?? '';
+  const passwordHash = hashPassword(data.password);
 
-  db.prepare(`
-    INSERT INTO organizations (id, name, nip, industry, employee_count)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(orgId, data.companyName, data.nip, data.industry, data.employeeCount);
+  try {
+    const duplicate = withTransaction(() => {
+      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(data.email);
+      if (existing) {
+        return true;
+      }
 
-  db.prepare(`
-    INSERT INTO users (id, org_id, email, full_name, password_hash, role, last_login_at)
-    VALUES (?, ?, ?, ?, ?, 'ADMIN', datetime('now'))
-  `).run(userId, orgId, data.email, data.fullName, hashPassword(data.password));
+      db.prepare(`
+        INSERT INTO organizations (id, name, nip, industry, employee_count)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(orgId, data.companyName, data.nip, data.industry, data.employeeCount);
 
-  createSessionAndSetCookie(userId, orgId, ip, ua, res);
+      db.prepare(`
+        INSERT INTO users (id, org_id, email, full_name, password_hash, role, last_login_at)
+        VALUES (?, ?, ?, ?, ?, 'ADMIN', datetime('now'))
+      `).run(userId, orgId, data.email, data.fullName, passwordHash);
 
-  writeAuditLog({
-    orgId,
-    actorUserId: userId,
-    actorEmail: data.email,
-    action: 'USER_REGISTERED',
-    resourceType: 'organization',
-    resourceId: orgId,
-    details: { companyName: data.companyName, nip: data.nip },
-    ipAddress: ip,
-    userAgent: ua,
-    severity: 'SECURITY',
-  });
+      createSessionAndSetCookie(userId, orgId, ip, ua, res);
+
+      writeAuditLog({
+        orgId,
+        actorUserId: userId,
+        actorEmail: data.email,
+        action: 'USER_REGISTERED',
+        resourceType: 'organization',
+        resourceId: orgId,
+        details: { companyName: data.companyName, nip: data.nip },
+        ipAddress: ip,
+        userAgent: ua,
+        severity: 'SECURITY',
+      });
+
+      return false;
+    });
+
+    if (duplicate) {
+      res.status(409).json({ error: 'Konto z tym adresem e-mail już istnieje.' });
+      return;
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('UNIQUE constraint failed')) {
+      res.status(409).json({ error: 'Konto z tym adresem e-mail już istnieje.' });
+      return;
+    }
+    throw err;
+  }
 
   res.status(201).json({
     user: {
@@ -138,13 +208,7 @@ authRouter.post('/register', authLimiter, (req, res) => {
       fullName: data.fullName,
       role: 'ADMIN',
     },
-    organization: {
-      id: orgId,
-      name: data.companyName,
-      nip: data.nip,
-      industry: data.industry,
-      employeeCount: data.employeeCount,
-    },
+    organization: getOrganizationById(orgId),
   });
 });
 
@@ -179,11 +243,14 @@ authRouter.post('/login', authLimiter, (req, res) => {
     | undefined;
 
   if (!user) {
+    // Equalize scrypt verification time to mitigate email enumeration
+    verifyPassword(password, DUMMY_PASSWORD_HASH);
     res.status(401).json({ error: 'Nieprawidłowy e-mail lub hasło.' });
     return;
   }
 
-  if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+  const lockedUntilMs = user.locked_until ? new Date(user.locked_until).getTime() : 0;
+  if (lockedUntilMs > Date.now()) {
     res.status(423).json({
       error: 'Konto zostało tymczasowo zablokowane po wielokrotnych błędnych próbach logowania.',
     });
@@ -192,7 +259,9 @@ authRouter.post('/login', authLimiter, (req, res) => {
 
   const valid = verifyPassword(password, user.password_hash);
   if (!valid) {
-    const attempts = user.failed_login_attempts + 1;
+    // If a prior lockout window has expired, start a fresh failure counter instead of re-locking on attempt 1
+    const baseFailures = user.locked_until && lockedUntilMs <= Date.now() ? 0 : user.failed_login_attempts;
+    const attempts = baseFailures + 1;
     const lockedUntil =
       attempts >= config.maxLoginFailures
         ? new Date(Date.now() + config.lockoutMinutes * 60_000).toISOString()
@@ -237,10 +306,6 @@ authRouter.post('/login', authLimiter, (req, res) => {
     severity: 'INFO',
   });
 
-  const org = db
-    .prepare('SELECT id, name, nip, industry, employee_count, fx_spread_pct FROM organizations WHERE id = ?')
-    .get(user.org_id);
-
   res.json({
     user: {
       id: user.id,
@@ -249,14 +314,18 @@ authRouter.post('/login', authLimiter, (req, res) => {
       fullName: user.full_name,
       role: user.role,
     },
-    organization: org,
+    organization: getOrganizationById(user.org_id),
   });
 });
 
 authRouter.post('/demo', (req, res) => {
   seedDemoWorkspaceIfEmpty();
   const parsed = demoSchema.safeParse(req.body ?? {});
-  const role = parsed.success ? parsed.data.role : 'ADMIN';
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Nieprawidłowa rola konta demo.' });
+    return;
+  }
+  const role = parsed.data.role;
 
   const db = getDb();
   const user = db
@@ -287,10 +356,6 @@ authRouter.post('/demo', (req, res) => {
     severity: 'INFO',
   });
 
-  const org = db
-    .prepare('SELECT id, name, nip, industry, employee_count, fx_spread_pct FROM organizations WHERE id = ?')
-    .get(user.org_id);
-
   res.json({
     user: {
       id: user.id,
@@ -299,7 +364,7 @@ authRouter.post('/demo', (req, res) => {
       fullName: user.full_name,
       role: user.role,
     },
-    organization: org,
+    organization: getOrganizationById(user.org_id),
   });
 });
 
@@ -308,25 +373,41 @@ authRouter.post('/logout', (req, res) => {
   if (typeof rawToken === 'string' && rawToken.length > 0) {
     const db = getDb();
     const tokenHash = hashSessionToken(rawToken);
+    const sessionRow = db
+      .prepare(`
+        SELECT s.id, s.user_id, s.org_id, u.email
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ? AND s.revoked_at IS NULL
+      `)
+      .get(tokenHash) as { id: string; user_id: string; org_id: string; email: string } | undefined;
+
     db.prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE token_hash = ?`).run(
       tokenHash
     );
+
+    if (sessionRow) {
+      writeAuditLog({
+        orgId: sessionRow.org_id,
+        actorUserId: sessionRow.user_id,
+        actorEmail: sessionRow.email,
+        action: 'LOGOUT',
+        resourceType: 'session',
+        resourceId: sessionRow.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.get('user-agent') ?? '',
+        severity: 'INFO',
+      });
+    }
   }
-  res.clearCookie(config.sessionCookieName, { path: '/' });
+  res.clearCookie(config.sessionCookieName, SESSION_COOKIE_CLEAR_OPTIONS);
   res.json({ ok: true });
 });
 
 authRouter.get('/me', requireAuth, (req, res) => {
-  const db = getDb();
-  const org = db
-    .prepare(
-      'SELECT id, name, nip, industry, employee_count, fx_spread_pct, currency FROM organizations WHERE id = ?'
-    )
-    .get(req.authUser!.orgId);
-
   res.json({
     user: req.authUser,
-    organization: org,
+    organization: getOrganizationById(req.authUser!.orgId),
     fxRates: NBP_FX_RATES,
   });
 });

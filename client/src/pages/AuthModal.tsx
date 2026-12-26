@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X, Shield, KeyRound, Building2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import type { Organization, User } from '../types';
 
 interface AuthModalProps {
   initialMode: 'login' | 'register';
+  demoLoading?: boolean;
   onClose: () => void;
   onAuthenticated: (user: User, org: Organization) => void;
   onLaunchDemo: (role: 'ADMIN' | 'FINANCE' | 'IT_SECURITY') => Promise<void>;
@@ -12,6 +13,7 @@ interface AuthModalProps {
 
 export function AuthModal({
   initialMode,
+  demoLoading = false,
   onClose,
   onAuthenticated,
   onLaunchDemo,
@@ -22,13 +24,47 @@ export function AuthModal({
   const [fullName, setFullName] = useState('');
   const [companyName, setCompanyName] = useState('');
   const [nip, setNip] = useState('');
-  const [employeeCount, setEmployeeCount] = useState(35);
+  const [employeeCount, setEmployeeCount] = useState('35');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const isBusy = submitting || demoLoading;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isBusy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isBusy, onClose]);
+
+  async function handleDemoClick(role: 'ADMIN' | 'FINANCE' | 'IT_SECURITY') {
+    setError(null);
+    try {
+      await onLaunchDemo(role);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Nie udało się uruchomić środowiska demo.');
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+
+    if (mode === 'register') {
+      const parsedEmployees = Number.parseInt(employeeCount, 10);
+      if (!Number.isInteger(parsedEmployees) || parsedEmployees < 1 || parsedEmployees > 50000) {
+        setError('Liczba osób w zespole musi wynosić od 1 do 50 000.');
+        return;
+      }
+      if (password.length < 10 || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+        setError('Hasło musi mieć minimum 10 znaków, zawierać wielką literę oraz cyfrę.');
+        return;
+      }
+    }
+
     setSubmitting(true);
 
     try {
@@ -46,7 +82,7 @@ export function AuthModal({
             body: JSON.stringify({
               companyName,
               nip,
-              employeeCount,
+              employeeCount: Number.parseInt(employeeCount, 10),
               fullName,
               email,
               password,
@@ -63,19 +99,28 @@ export function AuthModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="auth-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isBusy) onClose();
+      }}
+    >
       <div className="w-full max-w-md overflow-hidden rounded-xl border border-[#D9E2EC] bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-[#D9E2EC] bg-[#F6F8FA] px-5 py-4">
           <div className="flex items-center gap-2">
             <Shield className="h-4 w-4 text-[#0B4F4A]" />
-            <h2 className="text-base font-bold text-[#0F172A]">
+            <h2 id="auth-modal-title" className="text-base font-bold text-[#0F172A]">
               {mode === 'login' ? 'Logowanie do SubRadar' : 'Utwórz firmowe konto SubRadar'}
             </h2>
           </div>
           <button
             type="button"
+            disabled={isBusy}
             onClick={onClose}
-            className="rounded-md p-1 text-[#475569] hover:bg-[#EDF1F5] hover:text-[#0F172A]"
+            className="rounded-md p-1 text-[#475569] hover:bg-[#EDF1F5] hover:text-[#0F172A] disabled:opacity-50"
             aria-label="Zamknij"
           >
             <X className="h-4 w-4" />
@@ -94,22 +139,25 @@ export function AuthModal({
             <div className="mt-2.5 grid grid-cols-3 gap-2">
               <button
                 type="button"
-                onClick={() => onLaunchDemo('ADMIN')}
-                className="rounded-md bg-[#0B4F4A] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0F766E]"
+                disabled={isBusy}
+                onClick={() => handleDemoClick('ADMIN')}
+                className="rounded-md bg-[#0B4F4A] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0F766E] disabled:opacity-60"
               >
                 CFO (Admin)
               </button>
               <button
                 type="button"
-                onClick={() => onLaunchDemo('FINANCE')}
-                className="rounded-md border border-[#D9E2EC] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-[#EDF1F5]"
+                disabled={isBusy}
+                onClick={() => handleDemoClick('FINANCE')}
+                className="rounded-md border border-[#D9E2EC] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-[#EDF1F5] disabled:opacity-60"
               >
                 Księgowość
               </button>
               <button
                 type="button"
-                onClick={() => onLaunchDemo('IT_SECURITY')}
-                className="rounded-md border border-[#D9E2EC] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-[#EDF1F5]"
+                disabled={isBusy}
+                onClick={() => handleDemoClick('IT_SECURITY')}
+                className="rounded-md border border-[#D9E2EC] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-[#EDF1F5] disabled:opacity-60"
               >
                 IT Security
               </button>
@@ -129,6 +177,8 @@ export function AuthModal({
                       <input
                         type="text"
                         required
+                        minLength={2}
+                        maxLength={120}
                         value={companyName}
                         onChange={(e) => setCompanyName(e.target.value)}
                         placeholder="np. PolCode Sp. z o.o."
@@ -159,6 +209,8 @@ export function AuthModal({
                     <input
                       type="text"
                       required
+                      minLength={2}
+                      maxLength={100}
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Jan Kowalski"
@@ -171,10 +223,11 @@ export function AuthModal({
                     </label>
                     <input
                       type="number"
+                      required
                       min={1}
                       max={50000}
                       value={employeeCount}
-                      onChange={(e) => setEmployeeCount(Number(e.target.value))}
+                      onChange={(e) => setEmployeeCount(e.target.value)}
                       className="font-num w-full rounded-lg border border-[#D9E2EC] px-3 py-2 text-sm focus:border-[#0B4F4A] focus:outline-none"
                     />
                   </div>
@@ -203,6 +256,8 @@ export function AuthModal({
                 <input
                   type="password"
                   required
+                  minLength={mode === 'register' ? 10 : 1}
+                  maxLength={128}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={mode === 'register' ? 'Min. 10 znaków, duża litera i cyfra' : '••••••••••'}
@@ -219,7 +274,7 @@ export function AuthModal({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={isBusy}
               className="w-full rounded-lg bg-[#0B4F4A] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#0F766E] disabled:opacity-60"
             >
               {submitting

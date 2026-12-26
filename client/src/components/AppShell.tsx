@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   Radar,
   LayoutDashboard,
@@ -11,8 +11,9 @@ import {
   LogOut,
   Menu,
   X,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
-import { useState } from 'react';
 import { formatNip } from '../lib/api';
 import type { AppTab, Organization, User } from '../types';
 
@@ -23,6 +24,8 @@ interface AppShellProps {
   activeTab: AppTab;
   onSelectTab: (tab: AppTab) => void;
   onLogout: () => Promise<void>;
+  workspaceError?: string | null;
+  onRetryWorkspace?: () => Promise<void>;
   badges: {
     renewals?: number;
     zombies?: number;
@@ -46,10 +49,33 @@ export function AppShell({
   activeTab,
   onSelectTab,
   onLogout,
+  workspaceError,
+  onRetryWorkspace,
   badges,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
+
+  const employeeCount = organization.employeeCount ?? organization.employee_count;
+
+  async function handleLogoutClick() {
+    setLoggingOut(true);
+    try {
+      await onLogout();
+    } finally {
+      setLoggingOut(false);
+    }
+  }
 
   const navItems: Array<{
     id: AppTab;
@@ -118,6 +144,7 @@ export function AppShell({
           <div className="truncate text-sm font-semibold text-white">{organization.name}</div>
           <div className="font-num mt-0.5 text-[11px] text-teal-200/85">
             NIP {formatNip(organization.nip)}
+            {employeeCount !== undefined ? ` · ${employeeCount} os.` : ''}
           </div>
         </div>
 
@@ -167,12 +194,13 @@ export function AppShell({
             <span className="truncate text-[11px] text-teal-200">{ROLE_LABELS[user.role] ?? user.role}</span>
             <button
               type="button"
-              onClick={onLogout}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-teal-100 hover:bg-white/15"
+              disabled={loggingOut}
+              onClick={handleLogoutClick}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-teal-100 hover:bg-white/15 disabled:opacity-60"
               title="Wyloguj się"
             >
               <LogOut className="h-3.5 w-3.5" />
-              Wyjdź
+              {loggingOut ? '...' : 'Wyjdź'}
             </button>
           </div>
         </div>
@@ -232,7 +260,27 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-7">{children}</main>
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-7">
+          {workspaceError && activeTab !== 'dashboard' && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                {workspaceError}
+              </span>
+              {onRetryWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => void onRetryWorkspace()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Odśwież
+                </button>
+              )}
+            </div>
+          )}
+          {children}
+        </main>
       </div>
     </div>
   );

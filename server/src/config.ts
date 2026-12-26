@@ -1,7 +1,18 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const isProduction = process.env.NODE_ENV === 'production';
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const serverRoot = path.resolve(currentDir, '..');
+
+function resolvePort(): number {
+  const parsed = Number(process.env.PORT);
+  if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+    return parsed;
+  }
+  return 4000;
+}
 
 function resolveSessionSecret(): string {
   const fromEnv = process.env.SESSION_SECRET?.trim();
@@ -19,22 +30,55 @@ function resolveSessionSecret(): string {
     : crypto.randomBytes(32).toString('hex');
 }
 
+function normalizeOrigin(origin: string): string {
+  return origin.trim().replace(/\/+$/, '');
+}
+
+const port = resolvePort();
+const clientOrigin = normalizeOrigin(process.env.CLIENT_ORIGIN || 'http://localhost:5173');
+const cookieSecure =
+  process.env.COOKIE_SECURE !== undefined
+    ? process.env.COOKIE_SECURE === 'true'
+    : isProduction;
+
 export const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
   isProduction,
-  port: Number(process.env.PORT || 4000),
+  serverRoot,
+  port,
   sessionSecret: resolveSessionSecret(),
   dbPath:
     process.env.DB_PATH ||
-    path.resolve(process.cwd(), 'data', 'subradar.db'),
-  clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
-  cookieSecure: process.env.COOKIE_SECURE === 'true' || isProduction,
+    path.resolve(serverRoot, 'data', 'subradar.db'),
+  clientOrigin,
+  cookieSecure,
   sessionCookieName: 'subradar_session',
   sessionTtlMs: 1000 * 60 * 60 * 12, // 12 hours
   maxLoginFailures: 5,
   lockoutMinutes: 15,
   maxCsvUploadBytes: 5 * 1024 * 1024, // 5 MB
 } as const;
+
+export const SESSION_COOKIE_CLEAR_OPTIONS = {
+  httpOnly: true,
+  sameSite: 'lax' as const,
+  secure: config.cookieSecure,
+  path: '/',
+};
+
+export function getAllowedOrigins(): Set<string> {
+  const origins = new Set<string>([
+    `http://localhost:${config.port}`,
+    `http://127.0.0.1:${config.port}`,
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+  ]);
+  for (const part of config.clientOrigin.split(',')) {
+    const clean = normalizeOrigin(part);
+    if (clean) origins.add(clean);
+  }
+  return origins;
+}
 
 // Referencyjne kursy średnie NBP Tabela A (PLN)
 export const NBP_FX_RATES: Record<string, number> = {

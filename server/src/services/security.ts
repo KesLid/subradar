@@ -25,7 +25,9 @@ export function verifyPassword(plain: string, storedHash: string): boolean {
   }
   const salt = parts[4];
   const expectedHex = parts[5];
-  if (!salt || !expectedHex) return false;
+  if (!salt || !expectedHex || !/^[0-9a-f]+$/i.test(expectedHex) || expectedHex.length !== SCRYPT_KEYLEN * 2) {
+    return false;
+  }
 
   const derived = crypto.scryptSync(plain, salt, SCRYPT_KEYLEN, SCRYPT_OPTIONS);
   const expected = Buffer.from(expectedHex, 'hex');
@@ -66,25 +68,43 @@ export function validatePolishNip(rawNip: string): boolean {
 }
 
 /**
- * Neutralizes CSV Formula Injection (DDE / Excel =, +, -, @, tab, CR) on export.
+ * Neutralizes CSV Formula Injection (DDE / Excel =, +, -, @, tab, CR, LF) on export.
  */
 export function sanitizeCsvCell(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
-  const needsFormulaGuard = /^[=+\-@\t\r]/.test(raw);
+  const needsFormulaGuard = /^[\t\r\n]|^[ ]*[=+\-@]/.test(raw);
   const safe = needsFormulaGuard ? `'${raw}` : raw;
   const escaped = safe.replace(/"/g, '""');
   return `"${escaped}"`;
 }
 
 /**
- * Generates an RFC 5545 safe string for .ics calendar exports (prevents CRLF injection).
+ * Generates an RFC 5545 safe string for .ics calendar exports (prevents CRLF/CR injection).
  */
 export function sanitizeIcsText(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
     .replace(/;/g, '\\;')
     .replace(/,/g, '\\,')
-    .replace(/\r?\n/g, '\\n');
+    .replace(/\r\n|\r|\n/g, '\\n');
+}
+
+/**
+ * Validates a strict calendar date in YYYY-MM-DD format (rejects 2027-02-31, 2027-13-45, etc.).
+ */
+export function isValidIsoDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
 }
 
 export function newId(prefix: string): string {

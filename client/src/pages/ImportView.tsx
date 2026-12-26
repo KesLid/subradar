@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -31,6 +31,7 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
   const [preview, setPreview] = useState<CsvPreviewResponse | null>(null);
   const [selectedVendors, setSelectedVendors] = useState<Record<string, boolean>>({});
   const [history, setHistory] = useState<ImportHistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -38,14 +39,21 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
 
   const canImport = userRole !== 'VIEWER';
 
-  async function loadHistory() {
-    const res = await apiRequest<{ history: ImportHistoryItem[] }>('/api/imports/history');
-    setHistory(res.history);
-  }
+  const loadHistory = useCallback(async () => {
+    setHistoryError(null);
+    try {
+      const res = await apiRequest<{ history: ImportHistoryItem[] }>('/api/imports/history');
+      setHistory(res.history);
+    } catch (err) {
+      setHistoryError(
+        err instanceof Error ? err.message : 'Nie udało się pobrać historii importów.'
+      );
+    }
+  }, []);
 
   useEffect(() => {
-    loadHistory();
-  }, []);
+    void loadHistory();
+  }, [loadHistory]);
 
   async function runPreview(filename: string, csvText: string) {
     setLoading(true);
@@ -59,7 +67,7 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
       setPreview(res);
       const initialSel: Record<string, boolean> = {};
       for (const v of res.vendors) {
-        initialSel[v.vendorName] = v.isShadowItCandidate;
+        initialSel[v.vendorName] = !v.alreadyTracked && v.originalAmount > 0;
       }
       setSelectedVendors(initialSel);
     } catch (err) {
@@ -71,6 +79,8 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
 
   async function handleLoadSample() {
     setLoading(true);
+    setError(null);
+    setStatusMsg(null);
     try {
       const sample = await apiRequest<{ filename: string; csvText: string }>(
         '/api/imports/sample-csv'
@@ -84,20 +94,28 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
 
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    // Reset input value so selecting the same file again still triggers onChange
+    e.target.value = '';
     if (!file) return;
     if (file.size > 5 * 1024 * 1024) {
       setError('Plik przekracza limit 5 MB.');
       return;
     }
-    const text = await file.text();
-    await runPreview(file.name, text);
+    try {
+      const text = await file.text();
+      await runPreview(file.name, text);
+    } catch {
+      setError('Nie udało się odczytać wybranego pliku CSV.');
+    }
   }
 
   async function handleCommit() {
     if (!preview) return;
-    const chosen = preview.vendors.filter((v) => selectedVendors[v.vendorName]);
+    const chosen = preview.vendors.filter(
+      (v) => selectedVendors[v.vendorName] && !v.alreadyTracked && v.originalAmount > 0
+    );
     if (chosen.length === 0) {
-      setError('Zaznacz przynajmniej jedno nowe narzędzie do dodania do rejestru.');
+      setError('Zaznacz przynajmniej jedno nowe narzędzie z poprawną kwotą do dodania do rejestru.');
       return;
     }
     setCommitting(true);
@@ -126,7 +144,9 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
         }
       );
       setStatusMsg(
-        `Zapisano ${res.addedCount} nowych narzędzi SaaS w rejestrze (w tym ${res.shadowCount} oznaczonych jako Shadow IT) oraz zaktualizowano pulpit CFO.`
+        res.addedCount > 0
+          ? `Zapisano ${res.addedCount} nowych narzędzi SaaS w rejestrze (w tym ${res.shadowCount} oznaczonych jako Shadow IT) oraz zaktualizowano pulpit CFO.`
+          : 'Wybrane narzędzia znajdowały się już w rejestrze — nie dodano duplikatów.'
       );
       setPreview(null);
       await loadHistory();
@@ -137,6 +157,14 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
       setCommitting(false);
     }
   }
+
+  const selectedCount = preview
+    ? preview.vendors.filter(
+        (v) => selectedVendors[v.vendorName] && !v.alreadyTracked && v.originalAmount > 0
+      ).length
+    : 0;
+  const allAlreadyTracked =
+    preview !== null && preview.vendors.length > 0 && preview.vendors.every((v) => v.alreadyTracked);
 
   return (
     <div className="space-y-6">
@@ -243,7 +271,8 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
                     <td className="px-4 py-3">
                       <input
                         type="checkbox"
-                        disabled={v.alreadyTracked || !canImport}
+                        aria-label={`Importuj ${v.vendorName}`}
+                        disabled={v.alreadyTracked || !canImport || v.originalAmount <= 0}
                         checked={Boolean(selectedVendors[v.vendorName])}
                         onChange={(e) =>
                           setSelectedVendors((prev) => ({
@@ -287,28 +316,51 @@ export function ImportView({ userRole, onGlobalRefresh }: ImportViewProps) {
                     </td>
                   </tr>
                 ))}
+                {preview.vendors.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-8 text-center text-xs text-[#64748B]">
+                      Nie rozpoznano znanych dostawców SaaS w przesłanym wyciągu. Sprawdź kolumny z
+                      opisem operacji i kwotą.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
 
-          {canImport && (
-            <div className="flex items-center justify-between border-t border-[#D9E2EC] bg-[#F6F8FA] px-5 py-3.5">
+          {canImport ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#D9E2EC] bg-[#F6F8FA] px-5 py-3.5">
               <span className="text-xs text-[#475569]">
-                Zaznaczono{' '}
-                <strong>{Object.values(selectedVendors).filter(Boolean).length}</strong> nowych
-                narzędzi do dodania.
+                {allAlreadyTracked ? (
+                  'Wszystkie wykryte narzędzia znajdują się już w rejestrze.'
+                ) : (
+                  <>
+                    Zaznaczono <strong>{selectedCount}</strong> nowych narzędzi do dodania.
+                  </>
+                )}
               </span>
               <button
                 type="button"
-                disabled={committing}
+                disabled={committing || selectedCount === 0}
                 onClick={handleCommit}
-                className="rounded-lg bg-[#0B4F4A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F766E] disabled:opacity-60"
+                className="rounded-lg bg-[#0B4F4A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F766E] disabled:opacity-50"
               >
                 {committing ? 'Zapisywanie...' : 'Zapisz wykryte narzędzia w rejestrze'}
               </button>
             </div>
+          ) : (
+            <div className="border-t border-[#D9E2EC] bg-[#F6F8FA] px-5 py-3 text-xs text-[#64748B]">
+              Tryb tylko do odczytu (VIEWER) — podgląd skanera jest dostępny, ale zapis do rejestru
+              wymaga roli ADMIN, FINANCE lub IT_SECURITY.
+            </div>
           )}
         </section>
+      )}
+
+      {historyError && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
+          {historyError}
+        </div>
       )}
 
       {/* Past imports */}

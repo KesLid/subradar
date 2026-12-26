@@ -6,6 +6,11 @@ import { config } from '../config.js';
 let dbInstance: DatabaseSync | null = null;
 
 export function initDatabase(customPath?: string): DatabaseSync {
+  if (dbInstance) {
+    dbInstance.close();
+    dbInstance = null;
+  }
+
   const targetPath = customPath ?? config.dbPath;
   if (targetPath !== ':memory:') {
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -160,6 +165,8 @@ export function initDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_lic_org ON license_assignments(org_id);
     CREATE INDEX IF NOT EXISTS idx_audit_org_created ON audit_logs(org_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_sessions_org_exp ON sessions(org_id, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_spend_history_org ON spend_history(org_id, month_key);
   `);
 
   dbInstance = db;
@@ -173,9 +180,45 @@ export function getDb(): DatabaseSync {
   return dbInstance;
 }
 
+let transactionDepth = 0;
+
+export function withTransaction<T>(fn: () => T): T {
+  const db = getDb();
+  const isOuter = transactionDepth === 0;
+  if (isOuter) {
+    db.exec('BEGIN IMMEDIATE');
+  }
+  transactionDepth++;
+  try {
+    const result = fn();
+    transactionDepth--;
+    if (isOuter) {
+      db.exec('COMMIT');
+    }
+    return result;
+  } catch (err) {
+    transactionDepth--;
+    if (isOuter) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error if connection already rolled back
+      }
+    }
+    throw err;
+  }
+}
+
+export function purgeExpiredSessions(nowIso: string = new Date().toISOString()): number {
+  const db = getDb();
+  const result = db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso);
+  return Number(result.changes);
+}
+
 export function closeDatabase(): void {
   if (dbInstance) {
     dbInstance.close();
     dbInstance = null;
+    transactionDepth = 0;
   }
 }
