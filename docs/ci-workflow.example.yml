@@ -1,0 +1,36 @@
+name: SubRadar CI & Security Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install server & client dependencies
+        run: |
+          npm --prefix server ci
+          npm --prefix client ci
+
+      - name: Security Audit (Production Dependencies)
+        run: |
+          npm --prefix server audit --omit=dev --audit-level=high
+          npm --prefix client audit --omit=dev --audit-level=high
+
+      - name: Typecheck & Build
+        run: |
+          npm --prefix server run typecheck
+          npm --prefix server run build
+          npm --prefix client run typecheck
+          npm --prefix client run build
+
+      - name: Run Unit, Security & API Integration Tests
+        run: npm --prefix server run test
